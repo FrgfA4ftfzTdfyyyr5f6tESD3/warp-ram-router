@@ -42,11 +42,12 @@ Unlike [warp-migration-engine](https://github.com/FrgfA4ftfzTdfyyyr5f6tESD3/warp
 
 ### Prerequisites
 1. Install the official **Cloudflare WARP** Windows client (`warp-svc.exe` + `warp-cli.exe`).
-2. Copy the release binaries from `bin/` into a clean folder (e.g. `C:\warp-ram\`):
+2. Download `warp-ram-router-v0.1.0-windows-x86_64.zip` from [Releases](https://github.com/FrgfA4ftfzTdfyyyr5f6tESD3/warp-ram-router/releases) and extract it into a clean folder (e.g. `C:\warp-ram\`):
    - `warp_ram_cli.exe`
    - `warp_ram_router.dll`
    - `warp_injector.exe`
-3. Download [`protonvpn-wg-confgen`](https://github.com/hatemosphere/protonvpn-wg-confgen) (`protonvpn-wg-confgen.exe`) and place it in the same folder (`C:\warp-ram\`) if you want automatic ProtonVPN pool bootstrap/scanning (alternatively, you can paste or load any `wg.conf` from `4) Settings`).
+   - `wg.conf.example`
+3. Download `protonvpn-wg-confgen.exe` from [hatemosphere/protonvpn-wg-confgen Releases](https://github.com/hatemosphere/protonvpn-wg-confgen/releases) and place it in the same folder (`C:\warp-ram\`) if you want automatic ProtonVPN pool bootstrap/scanning (alternatively, you can paste or load any `wg.conf` from `4) Settings`).
 
 ### Running
 1. Open **PowerShell / Terminal as Administrator** in `C:\warp-ram\` and run:
@@ -65,6 +66,17 @@ Unlike [warp-migration-engine](https://github.com/FrgfA4ftfzTdfyyyr5f6tESD3/warp
 - `warp_ram_cli.exe --disconnect`
 - `warp_ram_cli.exe --trace`
 - `warp_ram_cli.exe --scan-pool [both|v4|v6]`
+
+---
+
+## 🐧 Quick Start (Linux `LD_PRELOAD`)
+
+1. Download `warp-ram-router-v0.1.0-linux-x86_64.tar.gz` from [Releases](https://github.com/FrgfA4ftfzTdfyyyr5f6tESD3/warp-ram-router/releases) and extract it:
+   ```bash
+   tar -xzf warp-ram-router-v0.1.0-linux-x86_64.tar.gz
+   cp wg.conf.example wg.conf   # fill in your WireGuard peer config
+   ```
+2. Run `warp-svc` with `LD_PRELOAD` pointing to `libwarp_ram_router.so` (and `WARP_RAM_CONFIG=./wg.conf`), then connect with `warp-cli connect`.
 
 ---
 
