@@ -1,0 +1,21 @@
+# Rust build artifacts & release archives
+/target/
+/bin/
+**/*.rs.bk
+*.zip
+*.tar.gz
+
+# ProtonVPN & WireGuard configs / sessions / runtime pools
+*.conf
+!*.conf.example
+*.session.json
+servers.json
+healthy_pool.json
+protonvpn-wg-confgen.exe
+protonvpn-wg-confgen
+
+# Logs & local environment
+*.log
+.env
+.DS_Store
+Thumbs.db

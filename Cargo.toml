@@ -1,0 +1,20 @@
+[package]
+name = "warp-ram-router"
+version = "0.1.0"
+edition = "2021"
+description = "Userspace RAM WireGuard (boringtun) LD_PRELOAD socket switch for Cloudflare WARP"
+
+[lib]
+name = "warp_ram_router"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+boringtun = { version = "0.7", default-features = false }
+libc = "0.2"
+base64 = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
