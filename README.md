@@ -38,6 +38,70 @@ Unlike [warp-migration-engine](https://github.com/FrgfA4ftfzTdfyyyr5f6tESD3/warp
 
 ---
 
+## 🔬 Cloudflare WARP WireGuard Wire-Protocol Analysis (Empirical Findings)
+
+Based on live packet-level captures of the official Cloudflare WARP client (`2026.9.x` on Windows & Linux against `[2606:4700:d1::a29f:c36a]:3581` with `MTU=1280`) and controlled handshake-tail experiments, the modern official WARP WireGuard transport differs significantly from both **Standard WireGuard** and **Legacy/Manual WARP configs**.
+
+### 1. Three-Way Protocol Comparison
+
+| Feature | Standard WireGuard (Official WG) | WARP WireGuard (Legacy / Manual Config) | WARP WireGuard (Official Client 2026) |
+| :--- | :--- | :--- | :--- |
+| **First Byte (`b0` / Message Type)** | `0x01` (Init), `0x02` (Resp), `0x03` (Cookie), `0x04` (Data) | `0x01`, `0x02`, `0x03`, `0x04` *(WARP edge still accepts & replies with these)* | Top 2 bits set (`0xC0`): **`0xc1`**, **`0xc2`**, **`0xc4`** |
+| **3-Byte `reserved` (`client_id`)** | Always `00 00 00` | Either `00 00 00` (connects, but breaks on NAT/IP change) or static 3-byte API `client_id` (e.g. `"/rF8"` = `fe b1 7c`) | `00 00 00` in `0xc1`; server dynamically assigns a 24-bit `client_id` in `0xc2` (e.g. `027d00`, `02b800`, `03a200`, `00a200`), echoed in all `0xc4` packets |
+| **Handshake Initiation Size (Type 1)** | Fixed **148 bytes** | Fixed **148 bytes** (`0x01`) | `148B` standard + **variable Random Junk Padding** (`+22B` to `+142B`; observed `170, 178, 208, 271, 282, 289, 290B`) |
+| **Handshake Response Size (Type 2)** | Fixed **92 bytes** | Fixed **92 bytes** (`0x02`) | **Adaptive to Init**: returns exact **`92B` (`extra=0`)** if `0xc1` is `148B`; returns `92B` + **variable Random Junk Padding** (`376, 768, 771, 1117, 1255B`) if `0xc1` is padded |
+| **`mac2` Field in Type 2** | `16B` zeros (when not under load) | `16B` zeros (when not under load) | Exact `16B` zeros at bytes `76..92` right before the junk tail |
+| **Data Packet Padding (Type 4)** | Always padded to **16-byte multiple** (`len % 16 == 0`) | 16-byte multiple (standard client behavior) | **No 16-byte padding**; `len = IP_len + 32` (arbitrary even/odd sizes: `72, 78, 84, 92, 105, 113, 161, 181, 1310B`, capped at `1312B` for `MTU=1280`) |
+| **Data Header & Counter** | `16B` header + `16B` Poly1305 tag (`32B` overhead) + `ridx` `4B LE` + `ctr` `8B LE` | Identical | Identical (`32B` fixed overhead, `ridx` `4B LE`, sequential `counter` `8B LE`: `0, 1, 2, ...`) |
+| **Cryptography & Inner Payload** | `Noise_IKpsk2`, `X25519`, `ChaCha20-Poly1305`, `BLAKE2s` + raw IP packet | Identical | Identical (no custom framing inside the encrypted tunnel) |
+| **Key Provisioning & PSK** | Static keys in `wg.conf` (PSK optional) | Cloudflare registration API (X25519 keys, PSK, tunnel v4/v6) | Cloudflare registration API (required PSK + automated key management) |
+| **Endpoint & Connection Racing** | Single fixed IP:Port (typically `:51820`) | Selected Cloudflare edge IP:Port (e.g. `162.159.192.7:2408`) | Anycast IPv4/IPv6 + **Happy Eyeballs** parallel race across ports (`2408, 500, 1701, 4500, 3581`) |
+| **Parallel Control Traffic** | None | None | Parallel health/time probes (TLS on `:443` to `162.159.197.4` and NTP on `:123`) |
+| **DPI & NAT Resilience** | Vulnerable to `01 00 00 00`, `148B/92B`, and NAT port changes | Connects, but more exposed to `01 00 00 00` / `148B/92B` DPI filters and NAT shifts (if no `client_id`) | Resilient to `01 00 00 00`, fixed `148B/92B`, and mod-16 DPI signatures, plus NAT/IP-shift affinity via dynamic `client_id` |
+
+### 2. Byte-Level Packet Anatomy (Captured on Wire)
+
+- **Type 1 Initiation (`0xc1`, captured `len=170`, `std_len=148`, `extra=22`):**
+  - `[0]`: `c1` (`0xC0 | 0x01`)
+  - `[1..4]`: `00 00 00` (`res3=000000`)
+  - `[4..8]`: `00 01 be 01` (client `sender_index`)
+  - `[8..148]`: Standard `Noise_IKpsk2` body (`ephemeral` + `encrypted_static` + `encrypted_timestamp` + `mac1` + `mac2`)
+  - `[148..170]`: `46fa0d80...96a2c7e77164` (22-byte random junk tail)
+
+- **Type 2 Response (`0xc2`, captured `len=376`, `std_len=92`, `extra=284`):**
+  - `[0]`: `c2` (`0xC0 | 0x02`)
+  - `[1..4]`: `02 7d 00` (server-assigned 24-bit `client_id` for ECMP)
+  - `[4..8]`: `41 1e 2a 00` (server `sender_index`)
+  - `[8..12]`: `01 01 be 00` (client `receiver_index`)
+  - `[12..76]`: `ephemeral` (`32B`) + `encrypted_nothing` (`16B`) + `mac1` (`16B`)
+  - `[76..92]`: `00000000000000000000000000000000` (standard 16-byte zero `mac2`, confirming the exact 92B boundary)
+  - `[92..376]`: `dedb4ce5...31b0d3a5` (284-byte random junk tail)
+
+- **Type 4 Transport Data (`0xc4`):**
+  ```text
+  [0]      : 0xc4                      (0xC0 | 0x04)
+  [1..4]   : 02 7d 00                  (dynamic client_id from 0xc2)
+  [4..8]   : 41 1e 2a 00               (peer receiver_index, LE)
+  [8..16]  : 01 00 00 00 00 00 00 00   (sequential 64-bit LE counter)
+  [16..N]  : Encrypted IP packet + 16B Poly1305 tag (no 16-byte padding)
+  ```
+
+### 3. Controlled Tail-Manipulation Proof
+
+To verify whether the trailing bytes in `0xc1`/`0xc2` are cryptographic extensions or pure anti-DPI junk padding, we modified outgoing `0xc1` packets in-flight:
+
+| Test | Outgoing `0xc1` | Server `0xc2` Response | Session Result |
+| :--- | :--- | :--- | :--- |
+| **Strip tail (`extra=0`)** | `len=148` (exact standard size) | **`len=92` (`extra=0`)** | Connected & passed traffic cleanly |
+| **Synthetic `0xAA` tail (`extra=200`)** | `len=348` (`148B` + `200` × `0xAA`) | **`len=1117` (`extra=1025`)** | Connected & passed traffic cleanly |
+
+**Key Takeaways:**
+1. Trailing bytes after `148B` (`0xc1`) and `92B` (`0xc2`) are **100% unauthenticated random junk padding**—neither encrypted nor covered by `mac1`/`mac2`.
+2. Cloudflare's edge server **adapts its response**: sending an unpadded `148B` `0xc1` yields an exact `92B` `0xc2`, while sending a padded `0xc1` triggers a padded `0xc2` response.
+3. Legacy community notes claiming WARP WireGuard uses fixed `148B`/`92B` handshakes, unchanged message type bytes, static-only API `client_id`, and 16-byte data padding are **outdated** for the modern official WARP client.
+
+---
+
 ## 📦 Quick Start (Windows)
 
 ### Prerequisites
