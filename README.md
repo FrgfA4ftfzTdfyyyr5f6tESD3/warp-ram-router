@@ -106,7 +106,7 @@ To verify every byte of the `0xc1`/`0xc2`/`0xc4` handshake, we ran controlled in
 1. Trailing bytes after `148B` (`0xc1`) and `92B` (`0xc2`) are **100% unauthenticated random junk padding**—neither encrypted nor covered by `mac1`/`mac2`.
 2. `mac1` (`[116..132]`) is **strictly verified** by Cloudflare's edge **after** reversing `add_session_affinity_tag` (meaning clients must compute standard `BLAKE2s("mac1----" || peer_pubkey)` on the **untagged `0x01`** packet before applying `0xC0` and moving `[4] -> [7]`).
 3. `mac2` (`[132..148]`) is filled with 16 random bytes when no cookie is active and is not verified by the edge (`zero-mac2` passed cleanly).
-4. Legacy community notes claiming WARP WireGuard uses fixed `148B`/`92B` handshakes, unchanged message type bytes, static-only 3-byte `client_id`, and 16-byte data padding are **outdated** for the modern official WARP client.
+4. **3-byte (24-bit) API `client_id` is outdated:** Legacy community notes claiming WARP WireGuard uses a static 3-byte (24-bit) `client_id` from the registration API in `[1..4]`, fixed `148B`/`92B` handshakes, unchanged `0x01`/`0x02`/`0x04` message types, and 16-byte data padding are **wrong/outdated** for the modern official client. Official WARP (`conf.json`) has no static `client_id`; instead, the edge dynamically assigns a **4-byte (32-bit) `session_affinity_tag`** in `0xc2` (`[1..5]`, relocating byte `[4]` to `[7]`).
 
 ---
 
