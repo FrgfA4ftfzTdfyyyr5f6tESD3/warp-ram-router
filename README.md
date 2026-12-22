@@ -119,19 +119,19 @@ Because the post-quantum `ClientHello` is **`1552` bytes**, it exceeds a single 
 | **ALPN (`0x0010`)** | `["h3"]` | HTTP/3 only |
 | **Supported Versions (`0x002b`)** | `[0x0304]` | TLS 1.3 only |
 | **Cipher Suites** | **`[0x1302]`** (`TLS_AES_256_GCM_SHA384`) | Single cipher suite only (distinct from browsers that advertise `1301`/`1302`/`1303`) |
-| **Supported Groups (`0x000a`)** | `P256Kyber768Draft00 (0xfe32)`, `secp256r1 (0x0017)`, `secp384r1 (0x0018)`, `secp521r1 (0x0019)` | **No `X25519 (0x001d)`** — NIST curves + PQC avoid FIPS 140-2 `HelloRetryRequest` (`HRR`) round-trips *(Note: `2026.9` uses `0xfe32`; `2026.10+` desktop transitions to `X25519MLKEM768`)* |
+| **Supported Groups (`0x000a`)** | `P256Kyber768Draft00 (0xfe32)`, `secp256r1 (0x0017)`, `secp384r1 (0x0018)`, `secp521r1 (0x0019)` | **No `X25519 (0x001d)`** — NIST curves + PQC avoid FIPS 140-2 `HelloRetryRequest` (`HRR`) round-trips *(Note: `2026.9` stable, e.g. `2026.9.4083.0`, uses `0xfe32`; `2026.10+` desktop starting with `2026.10.2792.1` beta transitions to `X25519MLKEM768`)* |
 | **Key Share (`0x0033`)** | `P256Kyber768Draft00 (1249B)` + `secp256r1 (65B)` | Both key shares sent upfront in `ClientHello` |
-| **Signature Algorithms (`0x000d`)** | `[0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0401, 0x0501]` | ECDSA P-256/384/521 + RSA-PSS + RSA-PKCS1 |
+| **Signature Algorithms (`0x000d`)** | `[0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0401, 0x0501]` | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `ecdsa_secp521r1_sha512`, `rsa_pss_rsae_sha256`, `rsa_pss_rsae_sha384`, `rsa_pkcs1_sha256`, `rsa_pkcs1_sha384` |
 | **Extension Order** | `0x0000, 0x000a, 0x0010, 0x000d, 0x0033, 0x002d, 0x002b, 0x0039` | Exact 8-extension sequence (`0x0039` = standard QUIC transport params) |
 
 ### 4. Exact `quic_transport_parameters` (For `quiche::Config` / `tokio-quiche`)
 
-No proprietary or `grease_quic_bit (0x2ab2)` transport parameters are sent; all 13 parameters match standard `quiche` configuration:
+No proprietary parameters or `grease_quic_bit (0x2ab2)` are sent—do **not** call `enable_grease(true)` in `quiche::Config`. All 13 parameters match standard `quiche` configuration:
 
 | Parameter | ID | Default MTU Value | `MTU=1280` Value | Implementation Note |
 | :--- | :--- | :--- | :--- | :--- |
 | `max_idle_timeout` | `0x01` | **`5000`** (5s) | `5000` | Very short timeout — send periodic `PING`/keepalives every `2–3s` |
-| `max_udp_payload_size` | `0x03` | **`1500`** | **`1350`** | `1500` by default; drops to `1350` when `mtu=1280` is forced |
+| `max_udp_payload_size` | `0x03` | **`1500`** | **`1350`** | Configure via `set_max_recv_udp_payload_size` / `set_max_send_udp_payload_size` (`1500` by default, allowing `1353B` `1-RTT` packets; `1350` when `mtu=1280` is forced) |
 | `initial_max_data` | `0x04` | **`10_000_000`** | `10_000_000` | 10 MB connection-level flow control window |
 | `initial_max_stream_data_bidi_local` | `0x05` | **`1_000_000`** | `1_000_000` | 1 MB local bidi stream window |
 | `initial_max_stream_data_bidi_remote` | `0x06` | **`1_000_000`** | `1_000_000` | 1 MB remote bidi stream window |
