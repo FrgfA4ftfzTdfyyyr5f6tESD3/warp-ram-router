@@ -86,6 +86,66 @@ To verify whether the trailing bytes in `0xc1`/`0xc2` are cryptographic extensio
 
 ---
 
+## 🌐 Cloudflare WARP MASQUE (QUIC / HTTP/3) Protocol Analysis (Empirical Findings)
+
+In addition to WireGuard, we decrypted `QUIC Initial` packets (via RFC 9001 HKDF/AES-128-GCM key derivation from `DCID`) and sampled `Handshake` / `1-RTT` traffic from the official Cloudflare WARP client (`2026.9.x`, MASQUE mode against `[2606:4700:103::2]:8443`) under both **default MTU** and **`MTU=1280`**.
+
+### 1. QUIC Wire & Header Behavior (RFC 9000 / 9001)
+
+- **Standard QUIC v1 Framing:** Uses standard `0x00000001` (`QUIC v1`) with no custom header bitmasks (unlike WARP WireGuard's `0xC0` mask).
+- **Connection IDs:** Both `DCID` and `SCID` are fixed at **20 bytes**.
+- **Stateless Retry Flow:** The edge server immediately replies with a `128B` `Retry` packet, and the client retransmits its `Initial` packets with a `65B` token (`token_len=65`).
+- **`1-RTT` Short Headers:** Always `fixed=1` and `spin=0` (Spin Bit disabled), with alternating `key_phase` (`0`/`1`) and unaligned packet lengths (`42B` up to `1353B` at default MTU, or `1350B` at `MTU=1280`).
+- **MASQUE Tunneling:** Runs `HTTP/3` (`ALPN = "h3"`) with `CONNECT-IP` (RFC 9484) and `QUIC DATAGRAM` frames (RFC 9221 / RFC 9297, `max_datagram_frame_size=65536`).
+
+### 2. `Initial` Packet Fragmentation & Out-of-Frame Padding
+
+Because the post-quantum `ClientHello` is **`1552` bytes**, it exceeds a single `1200B` QUIC `Initial` packet and is split across two `Initial` packets:
+
+| Phase | Packet | `plain_len` | `quic_len` | `CRYPTO` Offset Range | Out-of-Frame Zero Padding (`TRAILING_PAD`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Pre-Retry** | `TX pn=0` | `1137B` | `1200B` | `0..1133` | `0B` |
+| **Pre-Retry** | `TX pn=1` | `428B` | `491B` | `1133..1556` | **`709B`** (`0x00` outside QUIC frame → `1200B` UDP) |
+| **Post-Retry (`token=65B`)** | `TX pn=2` | `1067B` | `1200B` | `0..1063` | `0B` |
+| **Post-Retry (`token=65B`)** | `TX pn=3` | `498B` | `631B` | `1063..1556` | **`569B`** (`0x00` outside QUIC frame → `1200B` UDP) |
+
+- Inside the QUIC `Initial` frames themselves, `quic_pad=0B`. Instead, both the official client and Cloudflare's edge (e.g., `72B + 1128B`, `160B + 1040B`) pad the remaining UDP datagram to `1200B` with `0x00` bytes **after** the QUIC packet length boundary.
+
+### 3. TLS 1.3 `ClientHello` Fingerprint (`len=1552`, BoringSSL FIPS / Post-Quantum Profile)
+
+| Field | Observed Official WARP Value | Notes for `quiche` / `tokio-quiche` Implementers |
+| :--- | :--- | :--- |
+| **SNI (`0x0000`)** | `consumer-masque.cloudflareclient.com` | Consumer MASQUE endpoint hostname |
+| **ALPN (`0x0010`)** | `["h3"]` | HTTP/3 only |
+| **Supported Versions (`0x002b`)** | `[0x0304]` | TLS 1.3 only |
+| **Cipher Suites** | **`[0x1302]`** (`TLS_AES_256_GCM_SHA384`) | Single cipher suite only (distinct from browsers that advertise `1301`/`1302`/`1303`) |
+| **Supported Groups (`0x000a`)** | `P256Kyber768Draft00 (0xfe32)`, `secp256r1 (0x0017)`, `secp384r1 (0x0018)`, `secp521r1 (0x0019)` | **No `X25519 (0x001d)`** — NIST curves + PQC avoid FIPS 140-2 `HelloRetryRequest` (`HRR`) round-trips *(Note: `2026.9` uses `0xfe32`; `2026.10+` desktop transitions to `X25519MLKEM768`)* |
+| **Key Share (`0x0033`)** | `P256Kyber768Draft00 (1249B)` + `secp256r1 (65B)` | Both key shares sent upfront in `ClientHello` |
+| **Signature Algorithms (`0x000d`)** | `[0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0401, 0x0501]` | ECDSA P-256/384/521 + RSA-PSS + RSA-PKCS1 |
+| **Extension Order** | `0x0000, 0x000a, 0x0010, 0x000d, 0x0033, 0x002d, 0x002b, 0x0039` | Exact 8-extension sequence (`0x0039` = standard QUIC transport params) |
+
+### 4. Exact `quic_transport_parameters` (For `quiche::Config` / `tokio-quiche`)
+
+No proprietary or `grease_quic_bit (0x2ab2)` transport parameters are sent; all 13 parameters match standard `quiche` configuration:
+
+| Parameter | ID | Default MTU Value | `MTU=1280` Value | Implementation Note |
+| :--- | :--- | :--- | :--- | :--- |
+| `max_idle_timeout` | `0x01` | **`5000`** (5s) | `5000` | Very short timeout — send periodic `PING`/keepalives every `2–3s` |
+| `max_udp_payload_size` | `0x03` | **`1500`** | **`1350`** | `1500` by default; drops to `1350` when `mtu=1280` is forced |
+| `initial_max_data` | `0x04` | **`10_000_000`** | `10_000_000` | 10 MB connection-level flow control window |
+| `initial_max_stream_data_bidi_local` | `0x05` | **`1_000_000`** | `1_000_000` | 1 MB local bidi stream window |
+| `initial_max_stream_data_bidi_remote` | `0x06` | **`1_000_000`** | `1_000_000` | 1 MB remote bidi stream window |
+| `initial_max_stream_data_uni` | `0x07` | **`1_000_000`** | `1_000_000` | 1 MB uni stream window (HTTP/3 control/QPACK) |
+| `initial_max_streams_bidi` | `0x08` | **`100`** | `100` | Max concurrent bidirectional streams |
+| `initial_max_streams_uni` | `0x09` | **`100`** | `100` | Max concurrent unidirectional streams |
+| `ack_delay_exponent` | `0x0a` | **`3`** | `3` | Standard RFC 9000 default |
+| `max_ack_delay` | `0x0b` | **`25`** (ms) | `25` | Standard RFC 9000 default |
+| `disable_active_migration` | `0x0c` | **`true`** (`flag`) | `true` | Set `true` for 1:1 fingerprint parity; set `false` if IP/port handoff is needed |
+| `initial_source_connection_id` | `0x0f` | **20 bytes** | 20 bytes | Matches the 20-byte `SCID` |
+| `max_datagram_frame_size` | `0x20` | **`65536`** | `65536` | Required for `QUIC DATAGRAM` (`enable_dgram`) carrying MASQUE IP packets |
+
+---
+
 ## ⚙️ Architecture: How `warp-ram-router` Works (Comparison with `warp-migration-engine`)
 
 `warp-ram-router` enables **Cloudflare WARP** (`MASQUE` and `WireGuard` protocols, in both `Full Tunnel` and `SOCKS5 Proxy` modes) to bootstrap through an in-memory userspace WireGuard tunnel (`boringtun`) and then **migrate cleanly to a direct connection** (`DirectLockedTeardown`)—without requiring a personal VPS relay.
