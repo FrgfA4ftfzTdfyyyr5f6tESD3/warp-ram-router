@@ -49,7 +49,7 @@ Based on live packet-level captures of the official Cloudflare WARP client (`202
      ```
    - In `0xc1`, the 4-byte tag `T0..T3` is `00 00 00 00` (with `S0` still moved from `[4]` to `[7]`).
    - In `0xc2`, Cloudflare's edge returns the assigned 4-byte `session_affinity_tag` in `[1..5]` (e.g. `05 35 00 67`, where the 4th byte can be non-zero).
-   - On receive (`clear_session_affinity_tag`), the client extracts `tag = u32::from_le_bytes(pkt[1..5])`, restores `pkt[0] &= 0x0f` (unless `0xcf`), restores `pkt[4] = pkt[7]`, and zeroes `[1..4]` and `[7]` before passing the packet to `boringtun`.
+   - On receive (`clear_session_affinity_tag`), the client extracts `tag = u32::from_le_bytes(pkt[1..5])`, restores `pkt[0] &= 0x0f` (explicitly skipping `pkt[0] == 0xcf`, which is a separate 16-byte control packet handled as type `5` in `boringtun::RateLimiter::verify_packet` and not needed for normal `0xc1`/`0xc2`/`0xc4` traffic), restores `pkt[4] = pkt[7]`, and zeroes `[1..4]` and `[7]` before passing the packet to `boringtun`.
    - Every subsequent `0xc4` transport packet echoes that 4-byte `tag` in `[1..5]` and moves `receiver_index[0]` from `[4]` to `[7]`.
 3. **Unauthenticated Adaptive Handshake Tail Padding:**
    - The official client appends random variable-length junk bytes immediately after the standard `148B` `0xc1` Noise initiation (`170B` to `290B` observed).
