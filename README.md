@@ -47,7 +47,8 @@ Based on live packet-level captures of the official Cloudflare WARP client (`202
                       └─ 4-byte tag ─┘           ▲
                                        S0 moved here
      ```
-   - In `0xc1`, the 4-byte tag `T0..T3` is `00 00 00 00` (with `S0` still moved from `[4]` to `[7]`).
+   - In `0xc1`, the 4-byte tag `T0..T3` is `00 00 00 00` **only on the initial handshake** of a new connection (with `S0` moved from `[4]` to `[7]`).
+   - **Important (Rekey Behavior):** On subsequent **rekeys** of an active session (`lport` unchanged), the official client **must reuse the existing `session_affinity_tag`** from the previous `0xc2` (e.g. sending `c1 03 e3 00 38` on rekey, NOT `c1 00 00 00 00`). Reusing the tag keeps ECMP pinned to the exact same backend server (`c2 03 e3 00 38` returned), whereas resetting to `00 00 00 00` on rekey causes ECMP to land on a different backend and issue a different tag.
    - In `0xc2`, Cloudflare's edge returns the assigned 4-byte `session_affinity_tag` in `[1..5]` (e.g. `05 35 00 67`, where the 4th byte can be non-zero).
    - On receive (`clear_session_affinity_tag`), the client extracts `tag = u32::from_le_bytes(pkt[1..5])`, restores `pkt[0] &= 0x0f` (explicitly skipping `pkt[0] == 0xcf`, which is a separate 16-byte control packet handled as type `5` in `boringtun::RateLimiter::verify_packet` and not needed for normal `0xc1`/`0xc2`/`0xc4` traffic), restores `pkt[4] = pkt[7]`, and zeroes `[1..4]` and `[7]` before passing the packet to `boringtun`.
    - Every subsequent `0xc4` transport packet echoes that 4-byte `tag` in `[1..5]` and moves `receiver_index[0]` from `[4]` to `[7]`.
@@ -101,6 +102,7 @@ To verify every byte of the `0xc1`/`0xc2`/`0xc4` handshake, we ran controlled in
 | **`0xc1` + recomputed std `mac1`** | Recomputed `mac1` on tagged `0xc1` | None (0 / 14 retries) | Dropped (`mac1` must be computed **before** tagging) |
 | **`0x01` + recomputed std `mac1`** | Reverted `[0]=0x01` + std `mac1` | **`0x02`** (`len=705`, `len=200`) | Edge accepted `0x01` and replied `0x02` |
 | **Standalone `boringtun` + `add_session_affinity_tag`** | Standard `0x01` + `mac1` -> `add_session_affinity_tag(0)` + 48B tail | **`0xc2`** (`len=92`, `tag=05350067`) | Handshake verified & **`0xc4`** keepalive sent |
+| **Rekey capture (`--hs-only --stop-after-hs 3`)** | Official `warp-svc.exe` rekey on `lport=58737` sent `c1 03e30038` (reused tag) | **`0xc2`** (`c2 03e30038`, same tag kept) | Rekey pinned to same backend server cleanly |
 
 **Key Takeaways:**
 1. Trailing bytes after `148B` (`0xc1`) and `92B` (`0xc2`) are **100% unauthenticated random junk padding**—neither encrypted nor covered by `mac1`/`mac2`.
