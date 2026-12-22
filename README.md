@@ -15,7 +15,7 @@ Based on live packet-level captures of the official Cloudflare WARP client (`202
 | Feature | Standard WireGuard (Official WG) | WARP WireGuard (Legacy / Manual Config) | WARP WireGuard (Official Client 2026) |
 | :--- | :--- | :--- | :--- |
 | **First Byte (`b0` / Message Type)** | `0x01` (Init), `0x02` (Resp), `0x03` (Cookie), `0x04` (Data) | `0x01`, `0x02`, `0x03`, `0x04` *(WARP edge still accepts & replies with these)* | Top 2 bits set (`0xC0` mask): **`0xc1`**, **`0xc2`**, **`0xc4`** |
-| **3-Byte `reserved` (`client_id`)** | Always `00 00 00` | Either `00 00 00` (connects, but breaks on NAT/IP change) or static 3-byte API `client_id` (e.g. `"/rF8"` = `fe b1 7c`) | `00 00 00` in `0xc1`; server **dynamically assigns** a 24-bit `client_id` in `0xc2` (e.g. `027d00`, `02b800`, `03a200`, `00a200`), echoed in all `0xc4` packets |
+| **Session Affinity Tag (`reserved` / `client_id`)** | Always `00 00 00` (`[1..4]`) | Either `00 00 00` (connects, breaks on NAT/IP change) or static 3-byte API `client_id` (e.g. `"/rF8"` = `fe b1 7c`) | **4-byte `session_affinity_tag`** placed in **`[1..5]`** after moving byte `[4]` to **`[7]`**: `00 00 00 00` in `0xc1`; server assigns a 4-byte tag in `0xc2` (e.g. `02 7d 00 00` or `05 35 00 67`), echoed in all `0xc4` packets |
 | **Handshake Initiation Size (Type 1)** | Fixed **148 bytes** | Fixed **148 bytes** (`0x01`) | `148B` standard + **variable Random Junk Padding** (`+22B` to `+142B`; observed `170, 178, 208, 271, 282, 289, 290B`) |
 | **Handshake Response Size (Type 2)** | Fixed **92 bytes** | Fixed **92 bytes** (`0x02`) | **Adaptive to Init**: returns exact **`92B` (`extra=0`)** if `0xc1` is `148B`; returns `92B` + **variable Random Junk Padding** (`376, 768, 771, 1117, 1255B`) if `0xc1` is padded |
 | **`mac2` Field in Type 2** | `16B` zeros (when not under load) | `16B` zeros (when not under load) | Exact `16B` zeros at bytes `76..92` right before the junk tail |
@@ -32,9 +32,25 @@ Based on live packet-level captures of the official Cloudflare WARP client (`202
 1. **`0xC0` Message-Type Bitmask (`0xc1`, `0xc2`, `0xc4`):**
    - Official WARP sets the two highest bits of byte `[0]` (`msg_type | 0xC0`), turning standard `0x01`/`0x02`/`0x04` into `0xc1`/`0xc2`/`0xc4`.
    - This immediately breaks naive DPI signatures matching `01 00 00 00` (`[0x01, 0x00, 0x00, 0x00]`) or `04 00 00 00`.
-2. **Dynamic Edge-Assigned `client_id` (Instead of Static-Only API Value):**
-   - Contrary to older community notes stating `client_id` is only read statically from the registration API (e.g., `"/rF8"`), the modern official client sends `res3 = 00 00 00` in `0xc1`.
-   - Cloudflare's edge server assigns a fresh 24-bit `client_id` in bytes `[1..4]` of `0xc2` (e.g., `02 7d 00`), and the client echoes that exact 3-byte tag in `[1..4]` of every subsequent `0xc4` transport packet for ECMP session affinity across NAT port changes.
+2. **4-Byte `session_affinity_tag` & Byte `4 -> 7` Relocation (`cf_tunnel_hacks`):**
+   - Standard `boringtun` generates a completely standard WireGuard packet (`0x01` / `0x02` / `0x04`), computes `mac1` over `[0..116]` using standard `BLAKE2s("mac1----" || peer_pubkey)`, and fills `mac2` (`[132..148]`) with 16 random bytes when no cookie is active.
+   - Immediately before sending on the wire (`add_session_affinity_tag`), the client transforms only the first 8 bytes **without recomputing `mac1`**:
+     ```text
+     Standard WireGuard (when mac1 is computed):
+     Byte:   [ 0 ]  [ 1   2   3 ]  [ 4   5   6   7 ]
+     Value:  [0x01] [00  00  00 ]  [ S0  S1  S2  00]
+                                     └─ sender_index ─┘
+
+     On-Wire WARP Format (after add_session_affinity_tag):
+     Byte:   [ 0 ]  [ 1   2   3   4 ]  [ 5   6   7 ]
+     Value:  [0xc1] [ T0  T1  T2  T3]  [ S1  S2  S0]
+                      └─ 4-byte tag ─┘           ▲
+                                       S0 moved here
+     ```
+   - In `0xc1`, the 4-byte tag `T0..T3` is `00 00 00 00` (with `S0` still moved from `[4]` to `[7]`).
+   - In `0xc2`, Cloudflare's edge returns the assigned 4-byte `session_affinity_tag` in `[1..5]` (e.g. `05 35 00 67`, where the 4th byte can be non-zero).
+   - On receive (`clear_session_affinity_tag`), the client extracts `tag = u32::from_le_bytes(pkt[1..5])`, restores `pkt[0] &= 0x0f` (unless `0xcf`), restores `pkt[4] = pkt[7]`, and zeroes `[1..4]` and `[7]` before passing the packet to `boringtun`.
+   - Every subsequent `0xc4` transport packet echoes that 4-byte `tag` in `[1..5]` and moves `receiver_index[0]` from `[4]` to `[7]`.
 3. **Unauthenticated Adaptive Handshake Tail Padding:**
    - The official client appends random variable-length junk bytes immediately after the standard `148B` `0xc1` Noise initiation (`170B` to `290B` observed).
    - Cloudflare's edge responds with a `0xc2` packet whose first `92B` are standard (including `16B` zero `mac2` at `[76..92]`), followed by a variable random tail (`376B` to `1255B` observed).
@@ -47,15 +63,17 @@ Based on live packet-level captures of the official Cloudflare WARP client (`202
 
 - **Type 1 Initiation (`0xc1`, captured `len=170`, `std_len=148`, `extra=22`):**
   - `[0]`: `c1` (`0xC0 | 0x01`)
-  - `[1..4]`: `00 00 00` (`res3=000000`)
-  - `[4..8]`: `00 01 be 01` (client `sender_index`)
-  - `[8..148]`: Standard `Noise_IKpsk2` body (`ephemeral` + `encrypted_static` + `encrypted_timestamp` + `mac1` + `mac2`)
+  - `[1..5]`: `00 00 00 00` (4-byte `session_affinity_tag`, zero in `0xc1`; byte `[4]` of `sender_index` moved to `[7]`)
+  - `[5..8]`: `01 be 01` (`S1, S2, S0` — remaining `sender_index` bytes + relocated byte `4` at `[7]`)
+  - `[8..116]`: Standard `Noise_IKpsk2` body (`ephemeral` + `encrypted_static` + `encrypted_timestamp`)
+  - `[116..132]`: Standard `mac1` computed **before** `add_session_affinity_tag` (over the untagged `0x01` header with `[4]=S0, [7]=00`)
+  - `[132..148]`: `mac2` (16 random bytes when no cookie is present; ignored by edge)
   - `[148..170]`: `46fa0d80...96a2c7e77164` (22-byte random junk tail)
 
 - **Type 2 Response (`0xc2`, captured `len=376`, `std_len=92`, `extra=284`):**
   - `[0]`: `c2` (`0xC0 | 0x02`)
-  - `[1..4]`: `02 7d 00` (server-assigned 24-bit `client_id` for ECMP)
-  - `[4..8]`: `41 1e 2a 00` (server `sender_index`)
+  - `[1..5]`: `02 7d 00 41` / `05 35 00 67` (server-assigned 4-byte `session_affinity_tag` for ECMP; original byte `[4]` of `sender_index` moved to `[7]`)
+  - `[5..8]`: `1e 2a 00` (`S1, S2, S0` of server `sender_index`)
   - `[8..12]`: `01 01 be 00` (client `receiver_index`)
   - `[12..76]`: `ephemeral` (`32B`) + `encrypted_nothing` (`16B`) + `mac1` (`16B`)
   - `[76..92]`: `00000000000000000000000000000000` (standard 16-byte zero `mac2`, confirming the exact 92B boundary)
@@ -64,25 +82,31 @@ Based on live packet-level captures of the official Cloudflare WARP client (`202
 - **Type 4 Transport Data (`0xc4`):**
   ```text
   [0]      : 0xc4                      (0xC0 | 0x04)
-  [1..4]   : 02 7d 00                  (dynamic client_id from 0xc2)
-  [4..8]   : 41 1e 2a 00               (peer receiver_index, LE)
+  [1..5]   : 05 35 00 67               (4-byte session_affinity_tag from 0xc2)
+  [5..8]   : 82 f2 00                  (S1, S2, S0 of peer receiver_index)
   [8..16]  : 01 00 00 00 00 00 00 00   (sequential 64-bit LE counter)
   [16..N]  : Encrypted IP packet + 16B Poly1305 tag (no 16-byte padding)
   ```
 
-### 4. Controlled Tail-Manipulation Proof
+### 4. Controlled Handshake Proofs (`tail`, `mac1`/`mac2`, and `session_affinity_tag`)
 
-To verify whether the trailing bytes in `0xc1`/`0xc2` are cryptographic extensions or pure anti-DPI junk padding, we modified outgoing `0xc1` packets in-flight:
+To verify every byte of the `0xc1`/`0xc2`/`0xc4` handshake, we ran controlled in-flight mutations and a standalone `boringtun` client (`0xc1 -> 0xc2 -> 0xc4`) against `[2606:4700:d1::a29f:c36a]:3581`:
 
-| Test | Outgoing `0xc1` | Server `0xc2` Response | Session Result |
+| Test | Modification | Server Response | Result |
 | :--- | :--- | :--- | :--- |
 | **Strip tail (`extra=0`)** | `len=148` (exact standard size) | **`len=92` (`extra=0`)** | Connected & passed traffic cleanly |
 | **Synthetic `0xAA` tail (`extra=200`)** | `len=348` (`148B` + `200` × `0xAA`) | **`len=1117` (`extra=1025`)** | Connected & passed traffic cleanly |
+| **Zero `mac2` (`132..148 = 0`)** | Cleared random `mac2` bytes | **`0xc2`** (`res3=053500`) | Connected & passed `0xc4` traffic cleanly |
+| **Flip 1 bit in `mac1` (`[116] ^= 1`)** | Corrupted `mac1` | None (0 / 6 retries) | Dropped silently (`mac1` strictly verified) |
+| **`0xc1` + recomputed std `mac1`** | Recomputed `mac1` on tagged `0xc1` | None (0 / 14 retries) | Dropped (`mac1` must be computed **before** tagging) |
+| **`0x01` + recomputed std `mac1`** | Reverted `[0]=0x01` + std `mac1` | **`0x02`** (`len=705`, `len=200`) | Edge accepted `0x01` and replied `0x02` |
+| **Standalone `boringtun` + `add_session_affinity_tag`** | Standard `0x01` + `mac1` -> `add_session_affinity_tag(0)` + 48B tail | **`0xc2`** (`len=92`, `tag=05350067`) | Handshake verified & **`0xc4`** keepalive sent |
 
 **Key Takeaways:**
 1. Trailing bytes after `148B` (`0xc1`) and `92B` (`0xc2`) are **100% unauthenticated random junk padding**—neither encrypted nor covered by `mac1`/`mac2`.
-2. Cloudflare's edge server **adapts its response**: sending an unpadded `148B` `0xc1` yields an exact `92B` `0xc2`, while sending a padded `0xc1` triggers a padded `0xc2` response.
-3. Legacy community notes claiming WARP WireGuard uses fixed `148B`/`92B` handshakes, unchanged message type bytes, static-only API `client_id`, and 16-byte data padding are **outdated** for the modern official WARP client.
+2. `mac1` (`[116..132]`) is **strictly verified** by Cloudflare's edge **after** reversing `add_session_affinity_tag` (meaning clients must compute standard `BLAKE2s("mac1----" || peer_pubkey)` on the **untagged `0x01`** packet before applying `0xC0` and moving `[4] -> [7]`).
+3. `mac2` (`[132..148]`) is filled with 16 random bytes when no cookie is active and is not verified by the edge (`zero-mac2` passed cleanly).
+4. Legacy community notes claiming WARP WireGuard uses fixed `148B`/`92B` handshakes, unchanged message type bytes, static-only 3-byte `client_id`, and 16-byte data padding are **outdated** for the modern official WARP client.
 
 ---
 
