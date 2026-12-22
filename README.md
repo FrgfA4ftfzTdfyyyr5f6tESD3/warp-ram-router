@@ -146,6 +146,50 @@ No proprietary parameters or `grease_quic_bit (0x2ab2)` are sent—do **not** ca
 
 ---
 
+## 🔒 Cloudflare WARP MASQUE H2 (TLS 1.3 over TCP) Protocol Analysis (Empirical Findings)
+
+Verified in both **`h2-only`** mode and **`h3-with-h2-fallback`** (with UDP blocked) against `[2606:4700:103::2]:8443` (`PASS` over 20s soak, zero UDP/QUIC leakage):
+
+### 1. TLS Record & Data Framing on TCP
+
+- **`ClientHello` Record:** Sent as a single unfragmented TLS record:
+  - `ContentType`: `0x16` (Handshake), `Record Version`: `0x0301`, `Record Length`: **`1524B`** (`ClientHello` = **`1520B`**), with **no** TLS padding extension (`0x0015`).
+- **`ServerHello` Record:**
+  - `ContentType`: `0x16`, `Record Version`: `0x0303`, `Record Length`: **`1243B`** (`ServerHello` = **`1239B`**).
+- **`ChangeCipherSpec` (`0x14`):** Both sides send a 1-byte `CCS` record (`rec_ver=0x0303`, `rec_len=1`) for TLS 1.3 middlebox compatibility.
+- **Application Data (`0x17`):** No 16-byte alignment (`mod16` varies freely); observed record lengths range from **`26B` to `1058B`** (common sizes: `41, 77, 89, 97, 110, 119, 160, 161, 292, 294, 1041B`).
+
+### 2. `ClientHello` (`len=1520`) & `ServerHello` (`len=1239`) Fingerprint
+
+- **SNI (`0x0000`):** `consumer-masque.cloudflareclient.com`
+- **ALPN (`0x0010`):** **Omitted (`alpn=[]`)** — unlike `H3` (`["h3"]`) and standard HTTP/2 browsers (`["h2", "http/1.1"]`), WARP `H2` sends no ALPN extension even in `h2-only` mode.
+- **Supported Versions (`0x002b`):** **`[0x0304, 0x0303]`** (TLS 1.3 + TLS 1.2, whereas `H3` advertises `0x0304` only).
+- **Cipher Suites (3 suites, all AES-256-GCM):**
+  - `0x1302` (`TLS_AES_256_GCM_SHA384`)
+  - `0xc030` (`TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`)
+  - `0xc02c` (`TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`)
+- **Supported Groups (`0x000a`) & Key Share (`0x0033`):** Identical to `H3` (`P256Kyber768Draft00 (0xfe32)`, `secp256r1`, `secp384r1`, `secp521r1` — **no `X25519`**; sends both `P256Kyber768Draft00 (1249B)` and `secp256r1 (65B)` upfront).
+- **Signature Algorithms (`0x000d`):** `[0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0401, 0x0501]` (identical to `H3`).
+- **Exact 10-Extension Order:**
+  `0x0000` (`server_name`) → `0x0017` (`extended_master_secret`) → `0xff01` (`renegotiation_info`) → `0x000a` (`supported_groups`) → `0x000b` (`ec_point_formats`) → `0x0023` (`session_ticket`) → `0x000d` (`signature_algorithms`) → `0x0033` (`key_share`) → `0x002d` (`psk_key_exchange_modes`) → `0x002b` (`supported_versions`).
+- **Server Selection (`ServerHello`):** Selects `0x0304` (TLS 1.3), `0x1302` (`TLS_AES_256_GCM_SHA384`), and `P256Kyber768Draft00 (1153B)` (`exts=[0x0033, 0x002b]`) without `HelloRetryRequest`.
+
+### 3. Three-Way Comparison: Standard H2 vs. WARP H3 vs. WARP H2
+
+| Feature | Standard H2 Client / Browser | WARP H3 (QUIC / UDP) | WARP H2 (TLS / TCP) |
+| :--- | :--- | :--- | :--- |
+| **Transport** | TCP + TLS 1.3 | QUIC v1 (UDP) | TCP + TLS 1.3 / 1.2 |
+| **ALPN (`0x0010`)** | `["h2", "http/1.1"]` | `["h3"]` | **None (`[]`)** |
+| **Cipher Suites** | `1301, 1302, 1303` + TLS 1.2 suites | **`[0x1302]`** only | **`[0x1302, 0xc030, 0xc02c]`** (AES-256-GCM only) |
+| **TLS Versions** | `0x0304, 0x0303` | `0x0304` only | `0x0304, 0x0303` |
+| **Supported Groups** | `X25519MLKEM768` / `X25519` first | `0xfe32`, `secp256r1`, `secp384r1`, `secp521r1` (no `X25519`) | `0xfe32`, `secp256r1`, `secp384r1`, `secp521r1` (no `X25519`) |
+| **Extensions Count** | ~15–18 + GREASE | 8 (includes `0x0039`) | 10 (includes `0x0017, 0xff01, 0x000b, 0x0023`) |
+| **GREASE** | Yes | **None** | **None** |
+| **`ClientHello` Size** | ~517B (or ~1800B with PQC) | `1552B` (2 `Initial` packets) | `1520B` (1 record `1524B`) |
+| **Data Padding** | Standard TLS / HTTP2 | Unaligned (`42B..1353B`) | Unaligned (`26B..1058B`) |
+
+---
+
 ## ⚙️ Architecture: How `warp-ram-router` Works (Comparison with `warp-migration-engine`)
 
 `warp-ram-router` enables **Cloudflare WARP** (`MASQUE` and `WireGuard` protocols, in both `Full Tunnel` and `SOCKS5 Proxy` modes) to bootstrap through an in-memory userspace WireGuard tunnel (`boringtun`) and then **migrate cleanly to a direct connection** (`DirectLockedTeardown`)—without requiring a personal VPS relay.
