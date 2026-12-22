@@ -169,10 +169,11 @@ Verified in both **`h2-only`** mode and **`h3-with-h2-fallback`** (with UDP bloc
   - `0xc030` (`TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`)
   - `0xc02c` (`TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`)
 - **Supported Groups (`0x000a`) & Key Share (`0x0033`):** Identical to `H3` (`P256Kyber768Draft00 (0xfe32)`, `secp256r1`, `secp384r1`, `secp521r1` — **no `X25519`**; sends both `P256Kyber768Draft00 (1249B)` and `secp256r1 (65B)` upfront).
-- **Signature Algorithms (`0x000d`):** `[0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0401, 0x0501]` (identical to `H3`).
+- **Signature Algorithms (`0x000d`):** `[0x0403 (ecdsa_secp256r1_sha256), 0x0503 (ecdsa_secp384r1_sha384), 0x0603 (ecdsa_secp521r1_sha512), 0x0804 (rsa_pss_rsae_sha256), 0x0805 (rsa_pss_rsae_sha384), 0x0401 (rsa_pkcs1_sha256), 0x0501 (rsa_pkcs1_sha384)]` (identical to `H3`).
 - **Exact 10-Extension Order:**
   `0x0000` (`server_name`) → `0x0017` (`extended_master_secret`) → `0xff01` (`renegotiation_info`) → `0x000a` (`supported_groups`) → `0x000b` (`ec_point_formats`) → `0x0023` (`session_ticket`) → `0x000d` (`signature_algorithms`) → `0x0033` (`key_share`) → `0x002d` (`psk_key_exchange_modes`) → `0x002b` (`supported_versions`).
 - **Server Selection (`ServerHello`):** Selects `0x0304` (TLS 1.3), `0x1302` (`TLS_AES_256_GCM_SHA384`), and `P256Kyber768Draft00 (1153B)` (`exts=[0x0033, 0x002b]`) without `HelloRetryRequest`.
+- **Rust / BoringSSL Implementation Note (`H2`):** Set `min_proto_version(TLS1_2)` (unlike `TLS1_3` for `H3`) so `[0x0304, 0x0303]` and the `0xc030`/`0xc02c` TLS 1.2 cipher suites are advertised, and do **not** configure an ALPN list.
 
 ### 3. Three-Way Comparison: Standard H2 vs. WARP H3 vs. WARP H2
 
