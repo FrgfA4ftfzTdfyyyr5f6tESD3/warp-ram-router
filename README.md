@@ -215,6 +215,40 @@ Verified in both **`h2-only`** mode and **`h3-with-h2-fallback`** (with UDP bloc
 | **`ClientHello` Size** | ~517B (or ~1800B with PQC) | `1552B` (2 `Initial` packets) | `1520B` (1 record `1524B`) |
 | **Data Padding** | Standard TLS / HTTP2 | Unaligned (`42B..1353B`) | Unaligned (`26B..1058B`) |
 
+### 4. Encrypted Tunnel Layer (`CF-CONNECT-IP`, mTLS, Framing & QUIC Params)
+
+Verified directly from the official `2026.9.3927.0` `warp-svc` binary (`warp_edge::masque`, `warp_edge::h3_tun`, `warp_edge::h2_tun`, `http_capsule`, and `tokio_quiche`):
+
+- **TLS / mTLS & Server Verification (`warp_edge::masque::ClientCertificateHook`):**
+  - **No HTTP auth headers:** Neither `H3` nor `H2` sends an `Authorization` or token header in `CONNECT`. Client authentication uses **mTLS** at the TLS layer with the registration ECDSA P-256 `private_key` (`set_certificate` / `set_private_key`).
+  - **Server pinning & EKU check:** `validate_server_pubkey` / `validate_server_chain` verifies the edge leaf public key against `endpoint_pub_key` and requires the `serverAuth` EKU (`missing serverAuth EKU`).
+  - **4 Official SNIs (`resolve_edge_tls_config`):**
+    - Consumer Full Tunnel: `consumer-masque.cloudflareclient.com`
+    - Consumer Proxy: `consumer-masque-proxy.cloudflareclient.com`
+    - Zero Trust Full Tunnel: `zt-masque.cloudflareclient.com`
+    - Zero Trust Proxy: `zt-masque-proxy.cloudflareclient.com`
+  - **Exact BoringSSL `fips` Strings:**
+    - `set_cipher_list` (H2 TLS 1.2): `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`
+    - `set_sigalgs_list`: `ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pkcs1_sha256:rsa_pkcs1_sha384`
+
+- **`CF-CONNECT-IP` Request & Server Response (Non-Standard RFC 9484):**
+
+| Field / Behavior | WARP H3 (`h3_tun::MasqueTunnel`) | WARP H2 (`h2_tun::H2Tunnel`) |
+| :--- | :--- | :--- |
+| **`:method`** | `CONNECT` | `CONNECT` |
+| **URI** | **`http://cloudflareaccess.com`** (`http://`) | **`https://cloudflareaccess.com`** (`https://`) |
+| **Protocol** | **`:protocol: cf-connect-ip`** *(not `connect-ip`)* | No `:protocol`; uses header **`cf-connect-proto: cf-connect-ip`** |
+| **Extra Headers** | `pq-enabled: "true" \| "false"`, optional `vnet` (ZT) | `pq-enabled: "true" \| "false"`, optional `vnet` (ZT) |
+| **Success Response (`200`)** | `cf-warp-colo`, `cf-warp-metal`, `CfConnectionId` | `cf-warp-colo`, `cf-warp-metal`, `CfConnectionId` |
+| **Error Response (`403`)** | `cf-warp-error` | `cf-warp-error` |
+| **Data Framing** | `QUIC DATAGRAM` (`Quarter Stream ID = stream_id / 4` via `tokio_quiche`); **no `Context ID = 0` (`0x00`) byte** in `encapsulate`/`decapsulate` (raw IP payload) | `http_capsule::DatagramCapsuleSocket` on `Upgraded` H2 stream: `[Type=0x00 varint][Length varint][Raw IP Packet]` (**no `Context ID = 0` byte**) |
+
+- **Internal QUIC Parameters (`h3_tun::create_connection_params`) & Post-Connect Behavior:**
+  - `initial_max_data = 10_000_000` (`10 MB`), `initial_max_stream_data_bidi_local / bidi_remote / uni = 1_000_000` (`1 MB`).
+  - `max_recv_udp_payload_size = 1500`, `max_send_udp_payload_size = 1353`.
+  - **Congestion Control (`TunnelUsage::congestion_control`):** Supports both `Cubic` and `BBRv2` (`quiche::recovery::gcongestion::bbr2`).
+  - **Control / Health Probes:** Sends `/h3-stats` on H3 for remote tunnel stats, runs `inside_tunnel_check` against `connectivity.cloudflareclient.com`, and falls back to IPv4 if IPv6 path MTU drops below `1280` (`Ipv6PathMtuTooLow`).
+
 ---
 
 ## ⚙️ Architecture: How `warp-ram-router` Works (Comparison with `warp-migration-engine`)
