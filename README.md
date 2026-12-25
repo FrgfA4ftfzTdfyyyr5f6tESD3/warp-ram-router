@@ -249,6 +249,40 @@ Verified directly from the official `2026.9.3927.0` `warp-svc` binary (`warp_edg
   - **Congestion Control (`TunnelUsage::congestion_control`):** Supports both `Cubic` and `BBRv2` (`quiche::recovery::gcongestion::bbr2`).
   - **Control / Health Probes:** Sends `/h3-stats` on H3 for remote tunnel stats, runs `inside_tunnel_check` against `connectivity.cloudflareclient.com`, and falls back to IPv4 if IPv6 path MTU drops below `1280` (`Ipv6PathMtuTooLow`).
 
+### Control-Plane API: Registration, Key Rotation & Endpoint Discovery (`TCP:443 HTTPS`)
+
+Verified against both `/usr/bin/warp-svc` (`2026.9.3927.0`) and live requests to `https://api.cloudflareclient.com/v0/reg` (see [`scripts/test_warp_api.py`](scripts/test_warp_api.py)):
+
+- **API Hosts & Required Headers:**
+  - **Hosts:** `api.cloudflareclient.com` (Consumer), `api.devices.cloudflare.com` (Zero Trust), `api.devices.fed.cloudflare.com` (FedRAMP).
+  - **Headers:**
+    - `Content-Type: application/json; charset=UTF-8`
+    - `CF-Client-Version: linux-2026.9.3927.0`
+    - `User-Agent: okhttp/3.12.1` *(mandatory — requests without a valid `User-Agent` are blocked by Cloudflare WAF with `403 error code: 1010`)*
+    - `Authorization: Bearer <token>` *(for `GET` / `PATCH` / `DELETE` on `/v0/reg/{id}`)*
+
+- **Initial Registration (`POST https://api.cloudflareclient.com/v0/reg`):**
+  - **WireGuard (`curve25519`):** Send `{"key": "<32B-X25519-pub-b64>", "tos": "<UTC-ISO8601>", "type": "Linux", "model": "PC", "locale": "en_US"}`.
+    - Returns `200 OK` with `id`, `token`, `account`, `config.interface.addresses` (`172.16.0.2`, `2606:4700:110:...`), `policy`, and `config.peers[0]`:
+      - `public_key`: `bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=`
+      - `endpoint.v4` / `v6`: rotated Anycast IP in `162.159.192.x:0` / `[2606:4700:d0::a29f:c00x]:0`
+      - `endpoint.host`: `engage.cloudflareclient.com:2408`
+      - `endpoint.ports`: `[2408, 500, 1701, 4500]`
+  - **MASQUE (`secp256r1`):** Generate an ECDSA P-256 (`prime256v1`) keypair, encode the **DER SubjectPublicKeyInfo (SPKI)** public key as Base64, and send `"key_type": "secp256r1"`, `"tunnel_type": "masque"` alongside `key`, `tos`, `type`, `model`, `locale`.
+    - Returns `200 OK` with `config.peers[0]`:
+      - `public_key`: PEM ECDSA P-256 server key (`-----BEGIN PUBLIC KEY-----...`)
+      - `endpoint.v4`: `162.159.198.2:0`, `endpoint.v6`: `[2606:4700:103::2]:0`
+      - `endpoint.host`: `engage.cloudflareclient.com:2408`
+      - `endpoint.ports`: `[443, 500, 1701, 4500, 4443, 8443, 8095]`
+
+- **Config Refresh, Key Rotation & Cleanup:**
+  - `GET /v0/reg/{id}` (`Authorization: Bearer <token>`) -> `200 OK` (refreshes `config`, `peers`, and `policy`).
+  - `PATCH /v0/reg/{id}` (`Authorization: Bearer <token>`) -> `200 OK` (`RotateKeys`; must keep the same `key_type` — switching `curve25519` to `secp256r1` via `PATCH` fails with `401 code 1001: Invalid public key`).
+  - `DELETE /v0/reg/{id}` (`Authorization: Bearer <token>`) -> `204 No Content`.
+
+- **Endpoint Discovery Behavior (`warp_edge::happy_eyeballs`):**
+  - `warp-svc` contains **no hardcoded endpoint IP list** and **no hidden multi-endpoint API** (`warp_api_client::addresses::fetch_api_ips` only resolves API hosts). `HappyEyeballs::race_endpoint_pair` simply races the single `v4`/`v6` pair (and `engage.cloudflareclient.com`) returned by `/v0/reg` across the returned port list. Alternative endpoints must be discovered client-side by probing Cloudflare Anycast CIDRs (e.g. `162.159.198.0/24`, `162.159.192.0/24`, `188.114.96.0/22`, `2606:4700:103::/48`, `2606:4700:d0::/48`, `2606:4700:d1::/48`).
+
 ---
 
 ## ⚙️ Architecture: How `warp-ram-router` Works (Comparison with `warp-migration-engine`)
